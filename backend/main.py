@@ -11,12 +11,13 @@ from backend.tools import execute_tool, tool_manifest
 from backend.planner import create_plan, optimize_context
 from backend.knowledge import initialize_knowledge, ingest, search_knowledge
 from backend.workflows import initialize_workflows, create_workflow, get_workflow, list_workflows
+from backend.agent_runtime import run_agent
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 app = FastAPI(
     title="AVENGERS NEURAL GENESIS",
-    version="0.4.0",
+    version="0.5.0",
     description="Cognitive and Agentic Intelligence Platform"
 )
 
@@ -29,7 +30,11 @@ You are AVENGERS NEURAL GENESIS.
 You are an advanced AI engineering and reasoning system.
 Use supplied conversation history and retrieved knowledge when relevant.
 Distinguish verified facts from assumptions.
-Never claim an action was executed unless it actually was.
+Use the registered tools when they materially help answer the user.
+For arithmetic, use calculator rather than guessing.
+For text statistics, use text_analysis.
+Never claim a tool was executed unless its result is supplied.
+Never request or invent access to tools that are not provided.
 """
 
 @app.on_event("startup")
@@ -51,7 +56,7 @@ class PlanRequest(BaseModel):
 
 @app.get("/")
 async def root():
-    return {"system": "AVENGERS NEURAL GENESIS", "version": "0.4.0"}
+    return {"system": "AVENGERS NEURAL GENESIS", "version": "0.5.0"}
 
 @app.get("/health")
 async def health():
@@ -60,6 +65,7 @@ async def health():
         "memory": "enabled",
         "knowledge": "enabled",
         "workflows": "enabled",
+        "agent_runtime": "enabled",
         "model": MODEL,
         "api_key_configured": bool(API_KEY)
     }
@@ -69,7 +75,7 @@ async def list_tools():
     return {"tools": tool_manifest()}
 
 @app.post("/execute")
-async def execute(name: str, argument: str):
+async def execute(name: str, argument: str = ""):
     try:
         return {"tool": name, "result": execute_tool(name, argument)}
     except Exception as exc:
@@ -121,7 +127,6 @@ async def agent(request: ChatRequest):
 
     session_id = request.session_id or str(uuid.uuid4())
     history = optimize_context(get_history(session_id, 30))
-
     knowledge = search_knowledge(request.message, limit=3)
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
@@ -144,16 +149,11 @@ async def agent(request: ChatRequest):
 
     try:
         async with httpx.AsyncClient(timeout=180) as client:
-            result = await client.post(
-                f"{BASE_URL}/chat/completions",
-                headers={"Authorization": f"Bearer {API_KEY}"},
-                json={"model": MODEL, "messages": messages}
+            result = await run_agent(
+                client, messages, API_KEY, BASE_URL, MODEL
             )
 
-        if result.status_code != 200:
-            raise HTTPException(502, f"Kimi API error: {result.text[:800]}")
-
-        answer = result.json()["choices"][0]["message"]["content"]
+        answer = result["response"]
 
         save_message(session_id, "user", request.message)
         save_message(session_id, "assistant", answer)
@@ -162,6 +162,8 @@ async def agent(request: ChatRequest):
             "session_id": session_id,
             "model": MODEL,
             "response": answer,
+            "tool_calls_executed": result["tool_calls_executed"],
+            "tool_trace": result["tool_trace"],
             "knowledge_sources": [
                 {"id": item["id"], "title": item["title"]}
                 for item in knowledge
